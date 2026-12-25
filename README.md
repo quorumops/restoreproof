@@ -37,8 +37,8 @@ status.
 
 | Check | Question it answers | What it does not prove |
 | --- | --- | --- |
-| `chunk-integrity` | Is every chunk in the artifact present, the right size, and the SHA-256 the manifest says? | That the chunks belong to this workload |
-| `artifact-assembly` | Does the chunk store rebuild the original file tree byte for byte? | That the tree is a working database |
+| `chunk-integrity` | Is every chunk in every declared volume present, the right size, and the SHA-256 the manifest says? | That the chunks belong to this workload |
+| `artifact-assembly` | Does every declared volume's chunk store rebuild its original file tree byte for byte, with every path inside the scratch directory? | That the tree is a working database |
 | `pg-verifybackup` | Does PostgreSQL's own verifier accept the file tree against `backup_manifest`? | That the cluster starts, or that WAL is sufficient |
 | `consistency-markers` | Do `backup_label`, `backup_manifest` and `pg_control` agree on WAL start, checkpoint and timeline? | Anything about the data pages |
 | `snapshot-read` | Does the snapshot identify as the cluster the markers came from, and do the canary table's heap pages hold the rows recorded before the backup? | Every other relation, TOASTed values, indexes |
@@ -54,21 +54,29 @@ before the backup. If the table is not readable, the verdict is not `PROVEN`.
 
 ## The adversarial harness, and the published catch rate
 
-A checker that never fails is decoration. So `restoreproof harness` plants six
+A checker that never fails is decoration. So `restoreproof harness` plants ten
 real faults into real backups and requires every one to be caught. It also runs
 the untouched restore point first and requires `PROVEN`, because a checker that
 rejects everything would otherwise score 100%.
 
 | Fault | What it simulates | Verdict | Caught by | Caught |
 | --- | --- | --- | --- | --- |
-| `missing-chunk` | One chunk of the artifact is deleted from the store, as a lost object or a partial upload would leave it. | UNPROVEN | chunk-integrity, artifact-assembly, coverage | yes |
+| `missing-chunk` | One chunk of the artifact is deleted from the store, as a lost object or a partial upload would leave it. | UNPROVEN | chunk-integrity, artifact-assembly, pg-verifybackup | yes |
 | `truncated-wal` | The WAL segment the backup needs is stored short, as a capture that stopped mid-segment would leave it. The chunk store is rewritten to be internally consistent, so only a WAL-aware check can catch it. | UNPROVEN | wal-coverage | yes |
-| `corrupted-page` | One byte inside a stored chunk is flipped, the way bit rot or a bad disk leaves it. The manifest still lists the original digest. | UNPROVEN | chunk-integrity, artifact-assembly, coverage | yes |
+| `corrupted-page` | One byte inside a stored chunk is flipped, the way bit rot or a bad disk leaves it. The manifest still lists the original digest. | UNPROVEN | chunk-integrity, artifact-assembly, pg-verifybackup | yes |
 | `stale-evidence` | The restore point's expiry is moved into the past: every check would still pass, but the evidence is older than the policy allows. | STALE | - | yes |
 | `wrong-volume` | The artifact is replaced by a self-consistent backup of a different PVC and workload. Every checksum in it is valid; it is simply not this workload's data. | UNPROVEN | identity | yes |
 | `missing-namespace` | The target namespace is gone from the cluster state, as it would be if someone deleted it after the backup was taken. | UNPROVEN | target-exists | yes |
+| `path-traversal` | The chunk manifest lists a file whose path walks up out of the scratch directory. Every chunk it references is valid, so the store is self-consistent; the defect is where the file would be written. | UNPROVEN | artifact-assembly | yes |
+| `symlink-escape` | The manifest asks for a symlink whose target is an absolute path outside the scratch directory. Recreating it hands anything that later walks the rebuilt tree a path out of the sandbox. | UNPROVEN | artifact-assembly | yes |
+| `second-volume-damaged` | The restore point declares two volumes and the second one is missing a chunk. The first volume is perfect, so a checker that grades only the first reports this restore point green. | UNPROVEN | chunk-integrity, artifact-assembly | yes |
+| `second-volume-ungraded` | The restore point declares two volumes and the second has no artifact in the restore point. Nothing about that volume was graded, so nothing about it may be reported as covered. | UNPROVEN | chunk-integrity, artifact-assembly, identity | yes |
 
-**Catch rate: 6/6.** Control: an untouched restore point grades `PROVEN`.
+**Catch rate: 10/10.** Control: an untouched restore point grades `PROVEN`.
+
+| Self-check | What it proves | Result |
+| --- | --- | --- |
+| `ledger-append-only` | Two verifications of the same restore point in the same second, with the same verdict, must leave two entries with different identities. The second must not replace the first. | pass |
 
 The table above is generated by the tool, not maintained by hand: CI runs
 `restoreproof harness --check-readme README.md` and fails if this file disagrees
@@ -127,8 +135,10 @@ CI gates on the verdict, so the codes are part of the interface:
 ## The evidence ledger
 
 One JSON entry per verification, appended, never overwritten. The file name
-carries the check time and the verdict, so the history of what was believed about
-a restore point survives. `restoreproof ledger --dir ledger` prints them with
+carries the check time, the verdict and a sequence number, and the file is created
+exclusively: two runs of the same restore point in the same second leave two
+entries, and neither replaces the other. The history of what was believed about a
+restore point survives. `restoreproof ledger --dir ledger` prints them with
 expiry re-applied: an entry recorded `PROVEN` last month reads `STALE` today
 without re-running anything.
 
@@ -180,7 +190,7 @@ go build -o /tmp/restoreproof ./cmd/restoreproof
 
 CI (`.github/workflows/ci.yml`) runs the whole thing against a real kind cluster:
 it deploys Postgres on a PVC, records markers, takes a real base backup over the
-replication protocol, captures it, requires `PROVEN`, then plants all six faults
-and requires 6/6.
+replication protocol, captures it, requires `PROVEN`, then plants all ten faults
+and requires 10/10.
 
 No licence file yet: that is the owner's call, not a default.
