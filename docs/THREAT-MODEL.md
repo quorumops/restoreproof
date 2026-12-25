@@ -34,8 +34,9 @@ Every input below can change a verdict, and every one is trusted as given.
 | The clock | the host, or `--now` | nothing: an overridden clock is recorded as `checked_at`, indistinguishable from a real reading |
 | The ledger directory | whatever filesystem it sits on | nothing: `0644` files, no signature, no chain |
 
-That table is the honest summary of this document. Five of the eight rows have
-no binding at all, and the threats below are the consequences.
+That table is the honest summary of this document. Every row is trusted, and
+none of the eight is bound to a source that the writer of the restore point does
+not control. The threats below are the consequences.
 
 ## 1. Evidence forged or edited after the fact
 
@@ -67,6 +68,12 @@ The write is a plain `os.WriteFile` at `0644` with no temp file, no `fsync` and
 no rename. A crash mid-write leaves a partial entry, and `LoadLedger` returns an
 error on the first unparseable file, so one truncated entry makes
 `restoreproof ledger` fail outright rather than report the rest and name the gap.
+
+The file name has one-second granularity, so two verifications of the same
+restore point in the same second with the same verdict write the same path, and
+the second replaces the first. That is the only way an existing entry gets
+replaced, and it should be closed with an exclusive create rather than relied on
+not to happen.
 
 **What would close it.** Pick at least one binding that survives an attacker
 with write access to the ledger:
