@@ -69,11 +69,14 @@ no rename. A crash mid-write leaves a partial entry, and `LoadLedger` returns an
 error on the first unparseable file, so one truncated entry makes
 `restoreproof ledger` fail outright rather than report the rest and name the gap.
 
-The file name has one-second granularity, so two verifications of the same
-restore point in the same second with the same verdict write the same path, and
-the second replaces the first. That is the only way an existing entry gets
-replaced, and it should be closed with an exclusive create rather than relied on
-not to happen.
+The file name carries the check time, the verdict and a sequence number, and the
+file is opened with `O_CREATE|O_EXCL`: two verifications of the same restore point
+in the same second with the same verdict now write two files, and the second
+cannot replace the first. An entry is never overwritten by this tool. That closes
+the one replacement path there was; it does not make the ledger tamper-evident,
+because anyone with write access to the directory can still delete a file or edit
+it in place, and nothing in an entry is signed. The append-only property is a
+property of this code, not of the storage.
 
 **What would close it.** Pick at least one binding that survives an attacker
 with write access to the ledger:
@@ -127,23 +130,30 @@ the artifact writer does not control.
 
 Two smaller gaps in the same class:
 
-- Only the first volume is graded. `storeDir()` returns `Captured.Volumes[0]`,
-  and the coverage check re-reads that same store once per declared volume. A
-  restore point that declares two volumes is graded on the first and reports the
-  second as covered.
-- The rebuild follows the manifest. `Assemble` joins each manifest path onto the
-  scratch directory without rejecting `..` or an absolute path, and creates any
-  symlink the manifest asks for. A hostile artifact can therefore write outside
-  the work directory on the host running the check. That is a write primitive on
-  the checker's host, not merely a wrong verdict.
+- The rebuild follows the manifest. `Assemble` now refuses absolute paths, `..`
+  elements and symlinks whose target leaves the scratch directory, and records
+  each refusal as a failure, so a manifest that asks to write outside the root
+  fails `artifact-assembly` instead of being followed. What remains is bounded,
+  not impossible: everything the checker writes lands inside one scratch
+  directory, but it still writes files the artifact chooses, with contents the
+  artifact chooses, as whatever user the checker runs as. A manifest naming
+  `pg_wal/archive_status` a hundred thousand times is refused but still costs the
+  disk and the time. The check bounds the blast radius to the scratch directory;
+  it does not make a hostile artifact safe to read, and the deployment answer is
+  still to run the rebuild as a user with no write access outside it.
+- Multi-volume grading covers the volumes the capture record declares. A volume
+  the record does not mention is not graded, because nothing knows it exists, and
+  a declared volume whose store is absent is `UNPROVEN` rather than covered. The
+  database checks (pg_verifybackup, pg_control, WAL, snapshot read) run against
+  the first declared volume whose tree carries a `pg_control` file; a restore
+  point that splits its data directory across two volumes is not modelled.
 
 **What would close it.** Anchor identity outside both the artifact and the
 restore point directory (threat 1), sign the chunk manifest at capture time with
 a key the capture host holds and publish the signature with the artifact, and
-verify the signature before reading a single chunk. Reject absolute paths and
-`..` in manifest entries, refuse symlink entries rather than recreating them, and
-run the rebuild as a user with no write access outside the work directory. Grade
-every declared volume, not `Volumes[0]`.
+verify the signature before reading a single chunk. Run the rebuild as a user
+with no write access outside the work directory, so a path that slips past the
+path rules still cannot reach anything that matters.
 
 ## 3. A hostile or lying target cluster
 
