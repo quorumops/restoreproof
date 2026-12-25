@@ -122,6 +122,16 @@ func Harness(w io.Writer, r *harness.Report) {
 	for _, n := range r.Notes {
 		fmt.Fprintf(w, "\nnote: %s\n", n)
 	}
+	if len(r.SelfChecks) > 0 {
+		fmt.Fprintf(w, "\nself-checks\n")
+		for _, sc := range r.SelfChecks {
+			result := "pass"
+			if !sc.Passed {
+				result = "FAIL"
+			}
+			fmt.Fprintf(w, "  %-6s %-22s %s\n", result, sc.ID, sc.Detail)
+		}
+	}
 }
 
 // HarnessMarkdown is the README table. The README is generated from the harness
@@ -143,6 +153,17 @@ func HarnessMarkdown(r *harness.Report) string {
 		fmt.Fprintf(&b, "| `%s` | %s | %s | %s | %s |\n", f.ID, f.What, f.Verdict, by, caught)
 	}
 	fmt.Fprintf(&b, "\n**Catch rate: %s.** Control: an untouched restore point grades `%s`.\n", r.CatchRate, r.CleanVerdict)
+	if len(r.SelfChecks) > 0 {
+		b.WriteString("\n| Self-check | What it proves | Result |\n")
+		b.WriteString("| --- | --- | --- |\n")
+		for _, sc := range r.SelfChecks {
+			result := "pass"
+			if !sc.Passed {
+				result = "**FAIL**"
+			}
+			fmt.Fprintf(&b, "| `%s` | %s | %s |\n", sc.ID, sc.What, result)
+		}
+	}
 	if !r.AllCaught {
 		b.WriteString("\n**This release does not catch every fault it plants.** The misses are listed above and are not hidden.\n")
 	}
