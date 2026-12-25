@@ -43,16 +43,16 @@ jobs:
           kubectl get storageclass
 
       - name: deploy postgres with a PVC
-        run: ./scripts/deploy-postgres.sh
+        run: bash scripts/deploy-postgres.sh
 
       - name: record markers before the backup
-        run: ./scripts/markers.sh
+        run: bash scripts/markers.sh
 
       - name: take a real base backup
-        run: ./scripts/backup.sh
+        run: bash scripts/backup.sh
 
       - name: capture the restore point
-        run: ./scripts/capture.sh
+        run: bash scripts/capture.sh
 
       - name: verify, and require PROVEN
         run: |
