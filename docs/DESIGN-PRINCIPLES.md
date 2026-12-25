@@ -70,10 +70,11 @@ existing one. The history of what was believed is the evidence; a tool that
 tidies it up destroys it.
 
 **Reviewer checks:** `WriteLedgerEntry` is the only writer, it writes a new path,
-and nothing else opens a ledger file for writing. The path has one-second
-granularity, so two runs in the same second with the same verdict collide; that
-is the one replacement path left, and it should be closed with an exclusive
-create (`O_EXCL`) rather than assumed away.
+and nothing else opens a ledger file for writing. The name carries the check time,
+the verdict and a sequence number, and the file is opened `O_CREATE|O_EXCL`, so two
+runs in the same second with the same verdict leave two entries and the second
+cannot replace the first. A change that opens a ledger file without `O_EXCL`, or
+that writes to a path it did not just create, fails review.
 
 ## 7. Optional checks never decide a verdict
 
