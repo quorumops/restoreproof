@@ -1,0 +1,8 @@
+/restoreproof
+/ledger/
+/verify.json
+/verify.txt
+/harness.json
+/catch-table.md
+*.log
+.DS_Store

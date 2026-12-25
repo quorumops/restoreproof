@@ -1,0 +1,99 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    name: real backup, real faults, real verdicts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: unit tests
+        run: go test ./...
+
+      - name: build
+        run: go build -o /usr/local/bin/restoreproof ./cmd/restoreproof
+
+      - name: install postgres client 16
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-16 jq
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
+      - name: create a real kind cluster
+        run: |
+          curl -sSLo ./kind "https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64"
+          chmod +x ./kind && sudo mv ./kind /usr/local/bin/kind
+          kind create cluster --name restoreproof --image kindest/node:v1.31.0 --wait 180s
+          kubectl version
+          kubectl get storageclass
+
+      - name: deploy postgres with a PVC
+        run: ./scripts/deploy-postgres.sh
+
+      - name: record markers before the backup
+        run: ./scripts/markers.sh
+
+      - name: take a real base backup
+        run: ./scripts/backup.sh
+
+      - name: capture the restore point
+        run: ./scripts/capture.sh
+
+      - name: verify, and require PROVEN
+        run: |
+          set -o pipefail
+          restoreproof verify --restore-point "$RUNNER_TEMP/rp" --ledger ledger --json > verify.json
+          jq -r '"verdict: \(.verdict.value) - \(.verdict.reason)"' verify.json
+          jq -e '.verdict.value == "PROVEN"' verify.json > /dev/null
+          restoreproof verify --restore-point "$RUNNER_TEMP/rp" --now "$(jq -r .checked_at verify.json)" > verify.txt
+
+      - name: plant six faults and require every one to be caught
+        run: |
+          restoreproof harness --restore-point "$RUNNER_TEMP/rp" --out harness.json --markdown > catch-table.md
+          cat catch-table.md
+          jq -r '"catch rate \(.catch_rate), control \(.clean_verdict)"' harness.json
+          jq -e '.all_caught == true' harness.json > /dev/null
+
+      - name: the README catch table must match the code
+        run: restoreproof harness --restore-point "$RUNNER_TEMP/rp" --check-readme README.md
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "## RestoreProof CI"
+            echo
+            echo '```'
+            cat verify.txt 2>/dev/null || jq -r '.verdict.value' verify.json 2>/dev/null || echo "no verification output"
+            echo '```'
+            echo
+            cat catch-table.md 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restoreproof-evidence
+          path: |
+            ledger/
+            verify.json
+            verify.txt
+            harness.json
+            catch-table.md
+          if-no-files-found: warn
