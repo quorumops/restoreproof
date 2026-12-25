@@ -237,34 +237,76 @@ type AssembleReport struct {
 	Bytes    int64
 	Failures []string
 	Dirs     int
+	// Refused counts manifest entries naming a path or a symlink target that
+	// would land outside the scratch directory. Nothing was written for them,
+	// and a refusal is never a pass: a manifest that asks to write outside the
+	// root is evidence the artifact is hostile or broken.
+	Refused  int
+	Refusals []string
 }
 
-// OK reports whether every file came back byte for byte.
-func (r AssembleReport) OK() bool { return len(r.Failures) == 0 }
+// maxReportedRefusals caps the refusal list. A manifest with a hundred
+// thousand hostile entries should be refused, not turned into a report that is
+// itself a denial of service.
+const maxReportedRefusals = 64
+
+// OK reports whether every file came back byte for byte and nothing was
+// refused for pointing outside the scratch directory.
+func (r AssembleReport) OK() bool { return len(r.Failures) == 0 && r.Refused == 0 }
+
+func (r *AssembleReport) refuse(format string, args ...any) {
+	r.Refused++
+	if len(r.Refusals) < maxReportedRefusals {
+		r.Refusals = append(r.Refusals, fmt.Sprintf(format, args...))
+	}
+}
 
 // Assemble rebuilds the file tree from the chunk store into dst.
 //
 // This is not a restore. It writes files into a scratch directory and checks
 // them against the manifest; no server is started and no data directory is
 // opened for recovery.
+//
+// The manifest is untrusted input. It arrives with the artifact, which is
+// exactly the thing under suspicion, so every path in it is treated as hostile
+// until it resolves inside dst: absolute paths, ".." elements and symlinks
+// whose target leaves dst are refused rather than cleaned up or clamped.
 func Assemble(storeDir string, m *model.ChunkManifest, dst string) (AssembleReport, error) {
 	rep := AssembleReport{}
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return rep, err
 	}
+	root, err := filepath.Abs(dst)
+	if err != nil {
+		return rep, err
+	}
 	for _, d := range m.Dirs {
-		if err := os.MkdirAll(filepath.Join(dst, filepath.FromSlash(d)), 0o755); err != nil {
+		target, err := safeJoin(root, d)
+		if err != nil {
+			rep.refuse("directory %q refused: %v", d, err)
+			continue
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
 			return rep, err
 		}
 		rep.Dirs++
 	}
 	for _, f := range m.Files {
-		target := filepath.Join(dst, filepath.FromSlash(f.Path))
+		target, err := safeJoin(root, f.Path)
+		if err != nil {
+			rep.refuse("file %q refused: %v", f.Path, err)
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return rep, err
 		}
 		if strings.HasPrefix(f.Mode, "symlink:") {
-			if err := os.Symlink(strings.TrimPrefix(f.Mode, "symlink:"), target); err != nil {
+			link := strings.TrimPrefix(f.Mode, "symlink:")
+			if err := safeLinkTarget(root, target, link); err != nil {
+				rep.refuse("symlink %q -> %q refused: %v", f.Path, link, err)
+				continue
+			}
+			if err := os.Symlink(link, target); err != nil {
 				rep.Failures = append(rep.Failures, fmt.Sprintf("%s: %v", f.Path, err))
 				continue
 			}
@@ -278,6 +320,71 @@ func Assemble(storeDir string, m *model.ChunkManifest, dst string) (AssembleRepo
 		rep.Bytes += f.Size
 	}
 	return rep, nil
+}
+
+// safeJoin resolves a manifest path under root and refuses anything that could
+// land outside it. Cleaning is not enough: filepath.Clean turns "a/../../b"
+// into "../b", which still escapes, so the containment check is on the result.
+func safeJoin(root, p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("empty path")
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("path contains a NUL byte")
+	}
+	slash := filepath.ToSlash(p)
+	if strings.HasPrefix(slash, "/") || filepath.IsAbs(p) {
+		return "", fmt.Errorf("absolute paths are refused")
+	}
+	if len(slash) > 1 && slash[1] == ':' {
+		return "", fmt.Errorf("drive-letter paths are refused")
+	}
+	for _, part := range strings.Split(slash, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("\"..\" is refused")
+		}
+	}
+	target := filepath.Join(root, filepath.FromSlash(slash))
+	if !within(root, target) {
+		return "", fmt.Errorf("resolves outside the scratch directory")
+	}
+	return target, nil
+}
+
+// safeLinkTarget refuses a symlink whose target leaves root. The target is
+// resolved lexically against the link's own directory: every link RestoreProof
+// creates is inside root, so a link that lexically stays inside root cannot be
+// used to reach anything outside it.
+func safeLinkTarget(root, linkPath, linkTarget string) error {
+	if linkTarget == "" {
+		return fmt.Errorf("empty target")
+	}
+	if strings.ContainsRune(linkTarget, 0) {
+		return fmt.Errorf("target contains a NUL byte")
+	}
+	if filepath.IsAbs(linkTarget) || strings.HasPrefix(filepath.ToSlash(linkTarget), "/") {
+		return fmt.Errorf("absolute targets are refused")
+	}
+	resolved := filepath.Join(filepath.Dir(linkPath), filepath.FromSlash(linkTarget))
+	if !within(root, resolved) {
+		return fmt.Errorf("target resolves outside the scratch directory")
+	}
+	return nil
+}
+
+// within reports whether path is root itself or sits underneath it.
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return !filepath.IsAbs(rel)
 }
 
 func assembleFile(storeDir string, f model.FileEntry, target string) error {
