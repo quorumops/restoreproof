@@ -15,68 +15,85 @@ import (
 	"github.com/quorumops/restoreproof/internal/pgmeta"
 )
 
-// checkChunkIntegrity: is every chunk in the artifact present and intact?
+// checkChunkIntegrity: is every chunk in every declared volume present and
+// intact?
 func (st *state) checkChunkIntegrity() (string, string, []string) {
-	storeDir, _, ok := st.storeDir()
-	if !ok {
+	if len(st.vols) == 0 {
 		return model.StatusUnproven, "the restore point declares no volume, so there is no artifact to check", nil
 	}
-	m, err := artifact.LoadManifest(storeDir)
-	if err != nil {
-		return model.StatusFail, "the chunk manifest could not be read, so the artifact has no index", []string{err.Error()}
+	var evidence, problems []string
+	for i, v := range st.vols {
+		m, err := st.ensureManifest(i)
+		if err != nil {
+			v.chunksErr = err
+			problems = append(problems, fmt.Sprintf("volume %q: the chunk manifest could not be read (%v), so this volume has no index and cannot be graded", v.ref.Name, err))
+			continue
+		}
+		rep, err := artifact.VerifyChunks(v.storeDir, m)
+		v.chunks, v.chunksErr, v.chunked = rep, err, true
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("volume %q: chunk verification stopped with an error: %v", v.ref.Name, err))
+			continue
+		}
+		evidence = append(evidence,
+			fmt.Sprintf("volume %q: %d files, %d chunks (%d unique), %s declared", v.ref.Name, m.Totals.Files, m.Totals.Chunks, m.Totals.UniqueChunks, humanBytes(m.Totals.Bytes)),
+			fmt.Sprintf("volume %q: checked %d unique chunks: %d present with matching size and SHA-256", v.ref.Name, rep.Checked, rep.OK),
+		)
+		if rep.Unreferenced > 0 {
+			evidence = append(evidence, fmt.Sprintf("volume %q: %d blob(s) in the store are not referenced by the manifest (harmless, reported for completeness)", v.ref.Name, rep.Unreferenced))
+		}
+		if !rep.OK_() {
+			problems = append(problems, fmt.Sprintf("volume %q: %d chunk(s) missing and %d corrupt; this volume's artifact cannot be rebuilt byte for byte", v.ref.Name, len(rep.Missing), len(rep.Corrupt)))
+			evidence = append(evidence, rep.Missing...)
+			evidence = append(evidence, rep.Corrupt...)
+		}
 	}
-	rep, err := artifact.VerifyChunks(storeDir, m)
-	if err != nil {
-		return model.StatusFail, "chunk verification stopped with an error", []string{err.Error()}
-	}
-	st.chunks = rep
-	st.chunksOK = rep.OK_()
-
-	evidence := []string{
-		fmt.Sprintf("volume %q: %d files, %d chunks (%d unique), %s declared", m.Volume.Name, m.Totals.Files, m.Totals.Chunks, m.Totals.UniqueChunks, humanBytes(m.Totals.Bytes)),
-		fmt.Sprintf("checked %d unique chunks: %d present with matching size and SHA-256", rep.Checked, rep.OK),
-	}
-	if rep.Unreferenced > 0 {
-		evidence = append(evidence, fmt.Sprintf("%d blob(s) in the store are not referenced by the manifest (harmless, reported for completeness)", rep.Unreferenced))
-	}
-	if !st.chunksOK {
-		evidence = append(evidence, rep.Missing...)
-		evidence = append(evidence, rep.Corrupt...)
-		return model.StatusFail,
-			fmt.Sprintf("%d chunk(s) missing and %d corrupt; the artifact cannot be rebuilt byte for byte", len(rep.Missing), len(rep.Corrupt)),
-			evidence
+	if len(problems) > 0 {
+		return model.StatusFail, fmt.Sprintf("%d of %d declared volume(s) could not be verified intact", len(problems), len(st.vols)), append(evidence, problems...)
 	}
 	return model.StatusPass, "", evidence
 }
 
-// checkAssembly: does the chunk store rebuild the original file tree, and does
-// every file hash match the manifest?
+// checkAssembly: does every declared volume's chunk store rebuild its original
+// file tree, and does every file hash match its manifest?
 func (st *state) checkAssembly() (string, string, []string) {
-	storeDir, _, ok := st.storeDir()
-	if !ok {
+	if len(st.vols) == 0 {
 		return model.StatusUnproven, "the restore point declares no volume", nil
 	}
-	m, err := artifact.LoadManifest(storeDir)
-	if err != nil {
-		return model.StatusFail, "the chunk manifest could not be read", []string{err.Error()}
+	var evidence, problems, refusals []string
+	files, bytes := 0, int64(0)
+	for i, v := range st.vols {
+		m, err := st.ensureManifest(i)
+		if err != nil {
+			v.assembleErr = err
+			problems = append(problems, fmt.Sprintf("volume %q: no readable chunk manifest, so it was not rebuilt", v.ref.Name))
+			continue
+		}
+		dst := st.materializedDir(i)
+		rep, err := artifact.Assemble(v.storeDir, m, dst)
+		v.assemble, v.assembleErr, v.assembled = rep, err, true
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("volume %q: rebuilding the file tree failed: %v", v.ref.Name, err))
+			continue
+		}
+		v.materialized = dst
+		files += rep.Files
+		bytes += rep.Bytes
+		evidence = append(evidence, fmt.Sprintf("volume %q: rebuilt %d files (%s) and %d directories into a scratch directory; no server was started", v.ref.Name, rep.Files, humanBytes(rep.Bytes), rep.Dirs))
+		if rep.Refused > 0 {
+			refusals = append(refusals, rep.Refusals...)
+			problems = append(problems, fmt.Sprintf("volume %q: the manifest names %d path(s) or symlink target(s) that would write outside the scratch directory; every one was refused and nothing outside it was written", v.ref.Name, rep.Refused))
+		}
+		if len(rep.Failures) > 0 {
+			problems = append(problems, fmt.Sprintf("volume %q: %d file(s) did not rebuild to their recorded SHA-256", v.ref.Name, len(rep.Failures)))
+			evidence = append(evidence, rep.Failures...)
+		}
 	}
-	rep, err := artifact.Assemble(storeDir, m, st.materialized)
-	if err != nil {
-		return model.StatusFail, "rebuilding the file tree failed", []string{err.Error()}
+	st.pickMaterialized()
+	if len(problems) > 0 {
+		return model.StatusFail, strings.Join(problems, "; "), append(append(evidence, refusals...), problems...)
 	}
-	st.assemble = rep
-	st.assembleOK = rep.OK()
-
-	evidence := []string{
-		fmt.Sprintf("rebuilt %d files (%s) and %d directories into a scratch directory; no server was started", rep.Files, humanBytes(rep.Bytes), rep.Dirs),
-	}
-	if !rep.OK() {
-		evidence = append(evidence, rep.Failures...)
-		return model.StatusFail,
-			fmt.Sprintf("%d file(s) did not rebuild to their recorded SHA-256", len(rep.Failures)),
-			evidence
-	}
-	evidence = append(evidence, fmt.Sprintf("all %d files match the SHA-256 recorded in the chunk manifest", rep.Files))
+	evidence = append(evidence, fmt.Sprintf("all %d file(s) across %d volume(s) match the SHA-256 recorded in their chunk manifests", files, len(st.vols)))
 	return model.StatusPass, "", evidence
 }
 
@@ -85,7 +102,7 @@ func (st *state) checkPGVerifyBackup() (string, string, []string) {
 	if st.tools.PGVerifyBackup == "" {
 		return model.StatusUnproven, "pg_verifybackup was not found on this host, so the file tree was not checked against the backup manifest", []string{"set --pg-bindir or RESTOREPROOF_PG_BINDIR, or put pg_verifybackup on PATH"}
 	}
-	if !st.assembleOK {
+	if !st.dbAssembled() {
 		return model.StatusUnproven, "did not run: the file tree could not be rebuilt from the chunk store", nil
 	}
 	manifestPath := filepath.Join(st.materialized, "backup_manifest")
@@ -117,7 +134,7 @@ func (st *state) checkPGVerifyBackup() (string, string, []string) {
 // Artifacts that disagree are how a "backup" turns out to be two different
 // backups stapled together.
 func (st *state) checkConsistency() (string, string, []string) {
-	if !st.assembleOK {
+	if !st.dbAssembled() {
 		return model.StatusUnproven, "did not run: the file tree could not be rebuilt from the chunk store", nil
 	}
 	st.ensureLabelAndManifest()
@@ -177,7 +194,7 @@ func (st *state) checkConsistency() (string, string, []string) {
 // checkSnapshotRead: read the snapshot itself. pg_control for identity and
 // consistency, then the canary relation's heap pages for actual data.
 func (st *state) checkSnapshotRead() (string, string, []string) {
-	if !st.assembleOK {
+	if !st.dbAssembled() {
 		return model.StatusUnproven, "did not run: the file tree could not be rebuilt from the chunk store", nil
 	}
 	st.ensureControlData()
@@ -247,7 +264,7 @@ func (st *state) checkSnapshotRead() (string, string, []string) {
 // checkWALCoverage: is the WAL needed to reach consistency actually present,
 // whole and unbroken?
 func (st *state) checkWALCoverage() (string, string, []string) {
-	if !st.assembleOK {
+	if !st.dbAssembled() {
 		return model.StatusUnproven, "did not run: the file tree could not be rebuilt from the chunk store", nil
 	}
 	st.ensureLabelAndManifest()
@@ -303,38 +320,55 @@ func (st *state) checkWALCoverage() (string, string, []string) {
 	return model.StatusPass, "", evidence
 }
 
-// checkIdentity: is this the artifact the capture record says it is?
+// checkIdentity: is every declared volume the artifact the capture record says
+// it is?
 func (st *state) checkIdentity() (string, string, []string) {
-	storeDir, vol, ok := st.storeDir()
-	if !ok {
+	if len(st.vols) == 0 {
 		return model.StatusUnproven, "the restore point declares no volume", nil
 	}
-	m, err := artifact.LoadManifest(storeDir)
-	if err != nil {
-		return model.StatusFail, "the chunk manifest could not be read", []string{err.Error()}
+	var evidence, problems, gaps []string
+	for i, v := range st.vols {
+		m, err := st.ensureManifest(i)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("volume %q: the chunk manifest could not be read, so its identity could not be checked: %v", v.ref.Name, err))
+			continue
+		}
+		name, pvcUID, workload := artifact.Identity(m)
+		evidence = append(evidence,
+			fmt.Sprintf("volume %q: artifact says volume %q, PVC UID %q, workload %q", v.ref.Name, name, pvcUID, workload),
+			fmt.Sprintf("volume %q: capture record says volume %q, PVC UID %q", v.ref.Name, v.ref.Name, v.ref.PVCUID),
+		)
+		if name != v.ref.Name {
+			problems = append(problems, fmt.Sprintf("volume %q: volume name mismatch: artifact is %q, capture record expects %q", v.ref.Name, name, v.ref.Name))
+		}
+		if pvcUID == "" || v.ref.PVCUID == "" {
+			gaps = append(gaps, fmt.Sprintf("volume %q: no PVC UID recorded on one side, so a volume swap cannot be ruled out", v.ref.Name))
+		} else if pvcUID != v.ref.PVCUID {
+			problems = append(problems, fmt.Sprintf("volume %q: PVC UID mismatch: artifact holds %s, capture record expects %s: this is another volume's backup", v.ref.Name, pvcUID, v.ref.PVCUID))
+		}
+		wantWorkload := v.ref.Workload
+		if wantWorkload == "" {
+			wantWorkload = st.rp.Source.Workload
+		}
+		if workload != "" && wantWorkload != "" && workload != wantWorkload {
+			problems = append(problems, fmt.Sprintf("volume %q: workload mismatch: artifact is %q, capture record expects %q", v.ref.Name, workload, wantWorkload))
+		}
 	}
-	name, pvcUID, workload := artifact.Identity(m)
-
-	var evidence []string
-	var problems []string
-	var gaps []string
-
-	evidence = append(evidence, fmt.Sprintf("artifact says: volume %q, PVC UID %q, workload %q", name, pvcUID, workload))
-	evidence = append(evidence, fmt.Sprintf("capture record says: volume %q, PVC UID %q, workload %q", vol.Name, st.rp.Source.PVCUID, st.rp.Source.Workload))
-
-	if name != vol.Name {
-		problems = append(problems, fmt.Sprintf("volume name mismatch: artifact is %q, capture record expects %q", name, vol.Name))
-	}
-	if pvcUID == "" || vol.PVCUID == "" {
-		gaps = append(gaps, "no PVC UID recorded on one side, so a volume swap cannot be ruled out")
-	} else if pvcUID != vol.PVCUID {
-		problems = append(problems, fmt.Sprintf("PVC UID mismatch: artifact holds %s, capture record expects %s: this is another volume's backup", pvcUID, vol.PVCUID))
-	}
-	if workload != "" && st.rp.Source.Workload != "" && workload != st.rp.Source.Workload {
-		problems = append(problems, fmt.Sprintf("workload mismatch: artifact is %q, capture record expects %q", workload, st.rp.Source.Workload))
-	}
-	if st.markersOK && st.markers.Source.PVCUID != "" && pvcUID != "" && st.markers.Source.PVCUID != pvcUID {
-		problems = append(problems, fmt.Sprintf("PVC UID mismatch against the pre-backup markers: markers saw %s, artifact holds %s", st.markers.Source.PVCUID, pvcUID))
+	// The markers were taken from the live cluster before the backup. One of the
+	// declared volumes must be the volume they saw.
+	if st.markersOK && st.markers.Source.PVCUID != "" {
+		matched := false
+		for i := range st.vols {
+			if m, err := st.ensureManifest(i); err == nil {
+				if _, uid, _ := artifact.Identity(m); uid == st.markers.Source.PVCUID {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			problems = append(problems, fmt.Sprintf("PVC UID mismatch against the pre-backup markers: markers saw %s, and no declared volume's artifact carries it", st.markers.Source.PVCUID))
+		}
 	}
 
 	if len(problems) > 0 {
@@ -343,7 +377,7 @@ func (st *state) checkIdentity() (string, string, []string) {
 	if len(gaps) > 0 {
 		return model.StatusUnproven, strings.Join(gaps, "; "), append(evidence, gaps...)
 	}
-	evidence = append(evidence, "volume identity matches the capture record and the pre-backup markers")
+	evidence = append(evidence, fmt.Sprintf("all %d volume(s) match the capture record and the pre-backup markers", len(st.vols)))
 	return model.StatusPass, "", evidence
 }
 
@@ -422,23 +456,26 @@ func (st *state) checkTargetExists() (string, string, []string) {
 func (st *state) checkCoverage() (string, string, []string) {
 	var problems []string
 	var evidence []string
+	var ungraded []string
 
-	for _, v := range st.rp.Captured.Volumes {
-		status := "missing"
-		detail := "the capture record lists this volume but no chunk store was found"
-		if storeDir, _, ok := st.storeDir(); ok {
-			if m, err := artifact.LoadManifest(storeDir); err == nil && m.Totals.Files > 0 {
-				status = "covered"
-				detail = fmt.Sprintf("%d files, %s in the chunk store", m.Totals.Files, humanBytes(m.Totals.Bytes))
-			}
+	for i, v := range st.vols {
+		status := "unproven"
+		detail := ""
+		if m, err := st.ensureManifest(i); err != nil {
+			detail = fmt.Sprintf("not graded: no readable chunk store (%v)", err)
+		} else if !v.graded() {
+			detail = "not graded: its chunks or its rebuilt tree did not pass"
+		} else {
+			status = "covered"
+			detail = fmt.Sprintf("%d files, %s in the chunk store, rebuilt and verified", m.Totals.Files, humanBytes(m.Totals.Bytes))
 		}
-		st.addCoverage("volume:"+v.Name, "volume", status, detail)
-		evidence = append(evidence, fmt.Sprintf("volume:%s %s (%s)", v.Name, status, detail))
+		st.addCoverage("volume:"+v.ref.Name, "volume", status, detail)
+		evidence = append(evidence, fmt.Sprintf("volume:%s %s (%s)", v.ref.Name, status, detail))
 		if status != "covered" {
-			problems = append(problems, "volume "+v.Name+" is not covered")
+			ungraded = append(ungraded, fmt.Sprintf("volume %q: %s", v.ref.Name, detail))
 		}
 	}
-	if len(st.rp.Captured.Volumes) == 0 {
+	if len(st.vols) == 0 {
 		problems = append(problems, "the capture record lists no volumes")
 		st.addCoverage("volume:*", "volume", "missing", "no volumes recorded")
 	}
@@ -491,6 +528,11 @@ func (st *state) checkCoverage() (string, string, []string) {
 
 	if len(problems) > 0 {
 		return model.StatusFail, strings.Join(problems, "; "), evidence
+	}
+	if len(ungraded) > 0 {
+		return model.StatusUnproven,
+			fmt.Sprintf("%d of %d declared volume(s) could not be graded: %s. A volume nobody graded is UNPROVEN, never covered", len(ungraded), len(st.vols), strings.Join(ungraded, "; ")),
+			evidence
 	}
 	return model.StatusPass, "", evidence
 }
