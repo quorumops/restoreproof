@@ -49,17 +49,18 @@ type Result struct {
 
 // Report is the harness output, and the source of the README's catch table.
 type Report struct {
-	Schema       string    `json:"schema"`
-	RestorePoint string    `json:"restore_point"`
-	GeneratedAt  time.Time `json:"generated_at"`
-	CleanVerdict string    `json:"clean_verdict"`
-	CleanOK      bool      `json:"clean_ok"`
-	Faults       []Result  `json:"faults"`
-	Caught       int       `json:"caught"`
-	Total        int       `json:"total"`
-	CatchRate    string    `json:"catch_rate"`
-	AllCaught    bool      `json:"all_caught"`
-	Notes        []string  `json:"notes"`
+	Schema       string      `json:"schema"`
+	RestorePoint string      `json:"restore_point"`
+	GeneratedAt  time.Time   `json:"generated_at"`
+	CleanVerdict string      `json:"clean_verdict"`
+	CleanOK      bool        `json:"clean_ok"`
+	Faults       []Result    `json:"faults"`
+	SelfChecks   []SelfCheck `json:"self_checks"`
+	Caught       int         `json:"caught"`
+	Total        int         `json:"total"`
+	CatchRate    string      `json:"catch_rate"`
+	AllCaught    bool        `json:"all_caught"`
+	Notes        []string    `json:"notes"`
 }
 
 // Options controls a harness run.
@@ -124,6 +125,38 @@ func Faults() []Fault {
 			ExpectCheck:   "target-exists",
 			ExpectVerdict: model.VerdictUnproven,
 			Plant:         plantMissingNamespace,
+		},
+		{
+			ID:            "path-traversal",
+			Title:         "Manifest path escapes the scratch directory",
+			What:          "The chunk manifest lists a file whose path walks up out of the scratch directory. Every chunk it references is valid, so the store is self-consistent; the defect is where the file would be written.",
+			ExpectCheck:   "artifact-assembly",
+			ExpectVerdict: model.VerdictUnproven,
+			Plant:         plantPathTraversal,
+		},
+		{
+			ID:            "symlink-escape",
+			Title:         "Symlink points outside, and a file follows it",
+			What:          "The manifest asks for a symlink whose target is an absolute path outside the scratch directory. Recreating it hands anything that later walks the rebuilt tree a path out of the sandbox.",
+			ExpectCheck:   "artifact-assembly",
+			ExpectVerdict: model.VerdictUnproven,
+			Plant:         plantSymlinkEscape,
+		},
+		{
+			ID:            "second-volume-damaged",
+			Title:         "Second volume has a missing chunk",
+			What:          "The restore point declares two volumes and the second one is missing a chunk. The first volume is perfect, so a checker that grades only the first reports this restore point green.",
+			ExpectCheck:   "chunk-integrity",
+			ExpectVerdict: model.VerdictUnproven,
+			Plant:         plantSecondVolumeDamaged,
+		},
+		{
+			ID:            "second-volume-ungraded",
+			Title:         "Second volume has no chunk store at all",
+			What:          "The restore point declares two volumes and the second has no artifact in the restore point. Nothing about that volume was graded, so nothing about it may be reported as covered.",
+			ExpectCheck:   "coverage",
+			ExpectVerdict: model.VerdictUnproven,
+			Plant:         plantSecondVolumeUngraded,
 		},
 	}
 }
@@ -237,7 +270,18 @@ func Run(opts Options) (*Report, error) {
 		}
 	}
 	rep.CatchRate = fmt.Sprintf("%d/%d", rep.Caught, rep.Total)
-	rep.AllCaught = rep.Caught == rep.Total && rep.CleanOK
+
+	// Self-checks: properties of the tool that need no backup. They are part of
+	// the same claim, so a failure here is a failure of the harness run.
+	rep.SelfChecks = runSelfChecks(opts.Now)
+	selfOK := true
+	for _, sc := range rep.SelfChecks {
+		if !sc.Passed {
+			selfOK = false
+			rep.Notes = append(rep.Notes, fmt.Sprintf("self-check %s failed: %s", sc.ID, sc.Detail))
+		}
+	}
+	rep.AllCaught = rep.Caught == rep.Total && rep.CleanOK && selfOK
 
 	if opts.Out != "" {
 		b, err := json.MarshalIndent(rep, "", "  ")
@@ -448,9 +492,162 @@ func plantMissingNamespace(rpDir string, now time.Time) (string, error) {
 	return fmt.Sprintf("removed namespace %q, its workloads and its PVCs from the cluster state snapshot", target), nil
 }
 
-// --- helpers --------------------------------------------------------------
+// --- self-checks ----------------------------------------------------------
 
-func loadStore(rpDir string) (string, *model.ChunkManifest, error) {
+// SelfCheck is a harness test that needs no backup: it proves a property of the
+// tool itself. The ledger self-check is here because the ledger is the product,
+// and a ledger that can be overwritten is not evidence.
+type SelfCheck struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	What   string `json:"what"`
+	Passed bool   `json:"passed"`
+	Detail string `json:"detail,omitempty"`
+}
+
+func runSelfChecks(now time.Time) []SelfCheck {
+	return []SelfCheck{selfCheckLedgerAppendOnly(now)}
+}
+
+// selfCheckLedgerAppendOnly: two verifications of the same restore point, in the
+// same second, with the same verdict, must leave two entries.
+func selfCheckLedgerAppendOnly(now time.Time) SelfCheck {
+	sc := SelfCheck{
+		ID:    "ledger-append-only",
+		Title: "The ledger appends, never replaces",
+		What:  "Two verifications of the same restore point in the same second, with the same verdict, must leave two entries with different identities. The second must not replace the first.",
+	}
+	dir, err := os.MkdirTemp("", "restoreproof-ledger-")
+	if err != nil {
+		sc.Detail = err.Error()
+		return sc
+	}
+	defer os.RemoveAll(dir)
+	at := now.UTC().Truncate(time.Second)
+	entry := func(reason string) *model.LedgerEntry {
+		return &model.LedgerEntry{
+			Schema:         model.SchemaLedger,
+			RestorePointID: "rp-collision",
+			Verdict:        model.Verdict{Value: model.VerdictProven, Reason: reason},
+			CheckedAt:      at,
+		}
+	}
+	first, err := verify.WriteLedgerEntry(dir, entry("first run"))
+	if err != nil {
+		sc.Detail = "the first entry could not be written: " + err.Error()
+		return sc
+	}
+	firstBody, err := os.ReadFile(first)
+	if err != nil {
+		sc.Detail = err.Error()
+		return sc
+	}
+	second, err := verify.WriteLedgerEntry(dir, entry("second run"))
+	if err != nil {
+		sc.Detail = "the second entry could not be written: " + err.Error()
+		return sc
+	}
+	if first == second {
+		sc.Detail = "two runs in the same second wrote the same file, so the second replaced the first: " + first
+		return sc
+	}
+	entries, err := verify.LoadLedger(dir)
+	if err != nil {
+		sc.Detail = err.Error()
+		return sc
+	}
+	if len(entries) != 2 {
+		sc.Detail = fmt.Sprintf("two runs left %d entr(ies) in the ledger, want 2", len(entries))
+		return sc
+	}
+	if entries[0].EntryID == entries[1].EntryID {
+		sc.Detail = "both entries carry the same identity: " + entries[0].EntryID
+		return sc
+	}
+	now2, err := os.ReadFile(first)
+	if err != nil {
+		sc.Detail = err.Error()
+		return sc
+	}
+	if string(now2) != string(firstBody) {
+		sc.Detail = "the first entry changed after the second was written"
+		return sc
+	}
+	sc.Passed = true
+	sc.Detail = fmt.Sprintf("two entries in the same second: %s and %s; the first is unchanged", filepath.Base(first), filepath.Base(second))
+	return sc
+}
+
+func plantPathTraversal(rpDir string, now time.Time) (string, error) {
+	storeDir, m, err := loadStore(rpDir)
+	if err != nil {
+		return "", err
+	}
+	tmpl, ok := stealableFile(m)
+	if !ok {
+		return "", fmt.Errorf("no single-chunk file to borrow chunks from")
+	}
+	escaped := "../../escaped-by-manifest.txt"
+	m.Files = append(m.Files, model.FileEntry{
+		Path:   escaped,
+		Size:   tmpl.Size,
+		Mode:   "0644",
+		SHA256: tmpl.SHA256,
+		Chunks: tmpl.Chunks,
+	})
+	if err := artifact.RewriteManifest(storeDir, m); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("added %q to the chunk manifest carrying the valid chunks of %s: the store is self-consistent and every digest checks out, so only the path itself is wrong", escaped, tmpl.Path), nil
+}
+
+func plantSymlinkEscape(rpDir string, now time.Time) (string, error) {
+	storeDir, m, err := loadStore(rpDir)
+	if err != nil {
+		return "", err
+	}
+	link := "escape-link"
+	target := "/etc"
+	sum := sha256.Sum256([]byte("symlink:" + target))
+	m.Files = append(m.Files,
+		model.FileEntry{Path: link, Size: 0, Mode: "symlink:" + target, SHA256: hex.EncodeToString(sum[:])},
+	)
+	if err := artifact.RewriteManifest(storeDir, m); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("added symlink %q -> %q to the chunk manifest: rebuilt as asked, it points straight out of the scratch directory, and every digest in the store still checks out", link, target), nil
+}
+
+func plantSecondVolumeDamaged(rpDir string, now time.Time) (string, error) {
+	storeDir, m, err := addSecondVolume(rpDir, "pgwal", true)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range m.Files {
+		if len(f.Chunks) == 0 {
+			continue
+		}
+		chunk := f.Chunks[0]
+		if err := os.Remove(filepath.Join(storeDir, artifact.BlobDir, chunk.SHA256+".chunk")); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("declared a second volume %q and deleted chunk %s of %s from it; the first volume is untouched and still perfect", "pgwal", short(chunk.SHA256), f.Path), nil
+	}
+	return "", fmt.Errorf("the copied store has no chunks to damage")
+}
+
+func plantSecondVolumeUngraded(rpDir string, now time.Time) (string, error) {
+	_, _, err := addSecondVolume(rpDir, "absent", false)
+	if err != nil {
+		return "", err
+	}
+	return "declared a second volume \"absent\" whose artifact is not in the restore point at all, so nothing about it can be graded", nil
+}
+
+// addSecondVolume declares a second volume on a restore point, optionally
+// copying the first volume's chunk store into it so a fault has something to
+// damage.
+func addSecondVolume(rpDir, name string, copyStore bool) (string, *model.ChunkManifest, error) {
 	rp, err := verify.LoadRestorePoint(rpDir)
 	if err != nil {
 		return "", nil, err
@@ -458,7 +655,70 @@ func loadStore(rpDir string) (string, *model.ChunkManifest, error) {
 	if len(rp.Captured.Volumes) == 0 {
 		return "", nil, fmt.Errorf("restore point has no volumes")
 	}
-	storeDir := filepath.Join(rpDir, rp.Captured.Volumes[0].Artifact)
+	base := rp.Captured.Volumes[0]
+	artifactPath := filepath.ToSlash(filepath.Join("volumes", name))
+	storeDir := filepath.Join(rpDir, artifactPath)
+	var m *model.ChunkManifest
+	if copyStore {
+		if err := copyTree(filepath.Join(rpDir, base.Artifact), storeDir); err != nil {
+			return "", nil, err
+		}
+		m, err = artifact.LoadManifest(storeDir)
+		if err != nil {
+			return "", nil, err
+		}
+		m.Volume.Name = name
+		if err := artifact.RewriteManifest(storeDir, m); err != nil {
+			return "", nil, err
+		}
+	}
+	vol := model.VolumeRef{
+		Name:      name,
+		PVCUID:    base.PVCUID,
+		Workload:  base.Workload,
+		Namespace: base.Namespace,
+		Artifact:  artifactPath,
+	}
+	if m != nil {
+		vol.Files, vol.Bytes, vol.Chunks = m.Totals.Files, m.Totals.Bytes, m.Totals.Chunks
+	}
+	rp.Captured.Volumes = append(rp.Captured.Volumes, vol)
+	b, err := json.MarshalIndent(rp, "", "  ")
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.WriteFile(filepath.Join(rpDir, "restorepoint.json"), append(b, '\n'), 0o644); err != nil {
+		return "", nil, err
+	}
+	return storeDir, m, nil
+}
+
+// stealableFile returns a single-chunk file whose valid chunk references a
+// fault can borrow, so the fault is about the path and not about the bytes.
+func stealableFile(m *model.ChunkManifest) (model.FileEntry, bool) {
+	for _, f := range m.Files {
+		if len(f.Chunks) == 1 && f.Size > 0 {
+			return f, true
+		}
+	}
+	return model.FileEntry{}, false
+}
+
+// --- helpers --------------------------------------------------------------
+
+func loadStore(rpDir string) (string, *model.ChunkManifest, error) {
+	return loadStoreAt(rpDir, 0)
+}
+
+func loadStoreAt(rpDir string, idx int) (string, *model.ChunkManifest, error) {
+	rp, err := verify.LoadRestorePoint(rpDir)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(rp.Captured.Volumes) <= idx {
+		return "", nil, fmt.Errorf("restore point declares %d volume(s), there is no volume %d", len(rp.Captured.Volumes), idx)
+	}
+	storeDir := filepath.Join(rpDir, rp.Captured.Volumes[idx].Artifact)
 	m, err := artifact.LoadManifest(storeDir)
 	if err != nil {
 		return "", nil, err
