@@ -231,7 +231,7 @@ type CheckResult struct {
 type CoverageItem struct {
 	Asset    string `json:"asset"`
 	Kind     string `json:"kind"`
-	Status   string `json:"status"` // covered, partial, missing
+	Status   string `json:"status"` // covered, unproven, missing
 	Evidence string `json:"evidence"`
 }
 
@@ -253,7 +253,12 @@ type ToolInfo struct {
 
 // LedgerEntry is the artifact. One per verification, append-only.
 type LedgerEntry struct {
-	Schema         string         `json:"schema"`
+	Schema string `json:"schema"`
+	// EntryID is this entry's identity inside the ledger: the sanitized restore
+	// point directory and the file name, which carries the check time, the
+	// verdict and a sequence number. Two entries written in the same second have
+	// different ids, because neither replaces the other.
+	EntryID        string         `json:"entry_id,omitempty"`
 	RestorePointID string         `json:"restore_point_id"`
 	Source         Source         `json:"source"`
 	Captured       Captured       `json:"captured"`
