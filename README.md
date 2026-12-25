@@ -135,7 +135,8 @@ without re-running anything.
 An entry holds: what was captured (volumes, database, WAL range), the coverage
 map, the markers recorded before the backup, every check with its status and
 evidence lines, the verdict with its reason, the check time, the expiry, the tool
-version, and the limits of the verdict. See `docs/EVIDENCE.md`.
+version, and the limits of the verdict. See `docs/EVIDENCE.md`, `docs/THREAT-MODEL.md` and
+`docs/DESIGN-PRINCIPLES.md`.
 
 ## What `PROVEN` does not mean
 
