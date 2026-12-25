@@ -62,7 +62,7 @@ jobs:
           jq -e '.verdict.value == "PROVEN"' verify.json > /dev/null
           restoreproof verify --restore-point "$RUNNER_TEMP/rp" --now "$(jq -r .checked_at verify.json)" > verify.txt
 
-      - name: plant six faults and require every one to be caught
+      - name: plant ten faults and require every one to be caught
         run: |
           restoreproof harness --restore-point "$RUNNER_TEMP/rp" --out harness.json --markdown > catch-table.md
           cat catch-table.md
